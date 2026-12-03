@@ -40,7 +40,10 @@ print(cur.fetchall())          # [(1, 'Ada')]
 
 - `connect(**kwargs)` — `host`/`port` select the server; `role`, `warehouse`, `database`
   and `schema` become `USE` statements (in that order) and `session_parameters`/`timezone`
-  become `ALTER SESSION SET`. Unrecognised keywords are accepted and ignored, so a
+  become `ALTER SESSION SET`. As on an account, a role the session cannot take refuses the
+  connection, while a warehouse, database or schema that does not exist (or is not the
+  role's) is left unset: `database="SNOWFLAKE", schema="PUBLIC"` opens in `SNOWFLAKE` with no
+  current schema, as that database holds no `PUBLIC`. Unrecognised keywords are accepted and ignored, so a
   configuration carried over from another warehouse still loads. Those names fold like
   unquoted SQL — `database="my_db"` selects `MY_DB` — so include the double quotes
   (`database='"my_db"'`) to reach an object whose real name is not upper case.
@@ -89,10 +92,11 @@ A connection holds one engine session, kept by the `frostlake` driver underneath
 `connect()` sets up — `USE ROLE`, `USE WAREHOUSE`, `USE DATABASE`, `USE SCHEMA`, then an
 `ALTER SESSION SET` for each of `session_parameters` and `timezone` — is the connection's
 scope. It goes on before the first statement, and back on any session that replaces a lost
-one. A setup statement the engine refuses (a warehouse or database that does not exist, a
-parameter it does not know) stays first in line: every statement fails with that refusal,
-its `query` naming the refused statement, until the engine accepts it. Nothing runs
-without the rest of the setup in its place.
+one. A warehouse, database or schema that cannot be used is skipped, as above. A setup
+statement the engine refuses (a role the session cannot take, a parameter it does not know)
+stays first in line: every statement fails with that refusal, its `query` naming the refused
+statement, until the engine accepts it. Nothing runs without the rest of the setup in its
+place.
 
 - **What is sent.** Once the engine has shown that it tracks sessions (its answers carry
   `newSession`, as engines from 0.1.0 do), every request that names the session also sends
@@ -121,9 +125,11 @@ without the rest of the setup in its place.
 export JAVA_HOME=/path/to/jdk17
 export FROSTLAKE_CLASSPATH="/path/to/frostlake-db.jar:<engine deps>"
 python3 test/test_facade.py
+python3 test/test_scanner.py
 ```
 
-The suite boots a real `DatabaseHttpServer` and covers connect-kwargs context
+`test/test_scanner.py` needs no server: it checks where binding and statement splitting
+read a token whole. The facade suite boots a real `DatabaseHttpServer` and covers connect-kwargs context
 (`CURRENT_DATABASE`/`CURRENT_SCHEMA`/`CURRENT_WAREHOUSE`), binding in both paramstyles,
 descriptions and type codes, `DictCursor`, `executemany`, `execute_string`, transaction
 discipline, the error surface and the session lifetime. Without `FROSTLAKE_CLASSPATH` the

@@ -411,6 +411,9 @@ class FacadeTest(unittest.TestCase):
         cur.execute("CREATE ROLE IF NOT EXISTS fac_role")
         # A role activates only for a user it reaches; the default user holds ACCOUNTADMIN.
         cur.execute("GRANT ROLE fac_role TO ROLE ACCOUNTADMIN")
+        # And it uses only a database it holds a privilege on: to any other role the database is
+        # one that does not exist, as on the account.
+        cur.execute("GRANT USAGE ON DATABASE fac_role_db TO ROLE fac_role")
         conn.close()
         conn2 = sc.connect(host="127.0.0.1", port=PORT, database="fac_role_db",
                            role="fac_role", timezone="UTC")
@@ -1072,8 +1075,16 @@ def _gone(session_id):
 _RELEASED = {"success": True, "sessionId": None, "newSession": False, "resultSets": []}
 
 # What connect() below sets up, in the order the connection applies it.
-_SETUP = ["USE ROLE R1", "USE WAREHOUSE W1", "USE DATABASE APP", "USE SCHEMA PUBLIC",
-          "ALTER SESSION SET QUERY_TAG = 'tagged'"]
+def _usable(statement):
+    return "EXECUTE IMMEDIATE '" + "BEGIN " + statement + "; EXCEPTION WHEN OTHER THEN NULL; END;'"
+
+
+_SETUP = ["USE ROLE R1", _usable("USE WAREHOUSE W1"), _usable("USE DATABASE APP"),
+          _usable("USE SCHEMA PUBLIC"), "ALTER SESSION SET QUERY_TAG = 'tagged'"]
+_UNKNOWN_PARAMETER = {"success": False, "sessionId": "s1", "newSession": False,
+                      "errorMessage": "SQL compilation error:\n"
+                                      "invalid parameter 'QUERY_TAG'",
+                      "resultSets": []}
 
 
 class SessionLifetimeTest(unittest.TestCase):
@@ -1171,44 +1182,38 @@ class SessionLifetimeTest(unittest.TestCase):
 
     def test_a_refused_setup_statement_is_the_one_named(self):
         self.engine.reply(_answer("s1", True, _status()))
-        self.engine.reply({"success": False, "sessionId": "s1", "newSession": False,
-                           "errorMessage": "Warehouse 'W1' does not exist or not authorized.",
-                           "resultSets": []})
+        for _ in _SETUP[1:4]:
+            self.engine.reply(_answer("s1", False, _status()))
+        self.engine.reply(_UNKNOWN_PARAMETER)
         conn = self.connect()
         with self.assertRaises(errors.ProgrammingError) as caught:
             conn.cursor().execute("SELECT 1")
-        self.assertEqual("USE WAREHOUSE W1", caught.exception.query)
+        self.assertEqual(_SETUP[4], caught.exception.query)
         self.assert_all_answered()
 
     def test_a_refused_setup_statement_keeps_failing_instead_of_falling_through(self):
-        missing = {"success": False, "sessionId": "s1", "newSession": False,
-                   "errorMessage": "SQL compilation error:\n"
-                                   "Warehouse 'W1' does not exist or not authorized.",
-                   "resultSets": []}
         self.engine.reply(_answer("s1", True, _status()))
-        self.engine.reply(missing)
-        self.engine.reply(missing)
+        for _ in _SETUP[1:4]:
+            self.engine.reply(_answer("s1", False, _status()))
+        self.engine.reply(_UNKNOWN_PARAMETER)
+        self.engine.reply(_UNKNOWN_PARAMETER)
         conn = self.connect()
         cur = conn.cursor()
         with self.assertRaises(errors.ProgrammingError) as first:
             cur.execute("SELECT 1")
         with self.assertRaises(errors.ProgrammingError) as second:
             cur.execute("SELECT CURRENT_WAREHOUSE()")
-        # Neither statement reached the engine, nor did the setup past the refused USE:
-        # each met the refused statement first. USE ROLE took, and is not sent again.
-        self.assertEqual(["USE ROLE R1", "USE WAREHOUSE W1", "USE WAREHOUSE W1"],
-                         self.engine.statements())
+        # Neither statement reached the engine: each met the refused statement first. The
+        # setup before it took, and is not sent again.
+        self.assertEqual(_SETUP + [_SETUP[4]], self.engine.statements())
         for caught in (first, second):
-            self.assertEqual("USE WAREHOUSE W1", caught.exception.query)
-        # Once the engine takes it (the warehouse was created meanwhile), the rest of the
-        # setup follows, and then the statement.
-        for _ in _SETUP[1:]:
-            self.engine.reply(_answer("s1", False, _status()))
+            self.assertEqual(_SETUP[4], caught.exception.query)
+        # Once the engine takes it, the statement follows.
+        self.engine.reply(_answer("s1", False, _status()))
         self.engine.reply(_answer("s1", False, _number("N", 1)))
         cur.execute("SELECT 1 AS N")
         self.assertEqual([(1,)], cur.fetchall())
-        self.assertEqual(["USE ROLE R1"] + ["USE WAREHOUSE W1"] * 3 + _SETUP[2:]
-                         + ["SELECT 1 AS N"], self.engine.statements())
+        self.assertEqual(_SETUP + [_SETUP[4]] * 2 + ["SELECT 1 AS N"], self.engine.statements())
         self.assert_all_answered()
 
     def test_closing_releases_the_session_once(self):
@@ -1266,14 +1271,13 @@ class OwedBeginTest(unittest.TestCase):
 
     def test_a_refused_setup_statement_leaves_the_begin_owed(self):
         self.engine.reply(_answer("s1", True, _status()))
-        self.engine.reply({"success": False, "sessionId": "s1", "newSession": False,
-                           "errorMessage": "SQL compilation error:\n"
-                                           "Warehouse 'W1' does not exist or not authorized.",
-                           "resultSets": []})
+        for _ in _SETUP[1:4]:
+            self.engine.reply(_answer("s1", False, _status()))
+        self.engine.reply(_UNKNOWN_PARAMETER)
         conn = self.connect(autocommit=False)
         cur = conn.cursor()
         self.assertRaises(errors.ProgrammingError, cur.execute, "INSERT INTO t VALUES (1)")
-        for _ in _SETUP[1:] + ["BEGIN"]:
+        for _ in _SETUP[4:] + ["BEGIN"]:
             self.engine.reply(_answer("s1", False, _status()))
         self.engine.reply(_answer("s1", False, _number("number of rows inserted", 1)))
         self.engine.reply(_answer("s1", False, _status()))
@@ -1281,7 +1285,7 @@ class OwedBeginTest(unittest.TestCase):
         conn.rollback()
         # Once the setup took, the INSERT ran inside the BEGIN it was owed, where the
         # rollback() reached it.
-        self.assertEqual(_SETUP[:2] + _SETUP[1:]
+        self.assertEqual(_SETUP + _SETUP[4:]
                          + ["BEGIN", "INSERT INTO t VALUES (1)", "ROLLBACK"],
                          self.engine.statements())
         insert = self.engine.executes()[-2]
@@ -1528,49 +1532,59 @@ class RefusedSetupLiveTest(unittest.TestCase):
         if PORT is None:
             self.skipTest("FROSTLAKE_CLASSPATH not set")
 
-    def test_a_refused_warehouse_keeps_failing_instead_of_falling_through(self):
+    def test_a_missing_warehouse_database_or_schema_is_left_unset(self):
+        # As Snowflake's login: the connection opens, and what cannot be used stays unset.
         admin = sc.connect(host="127.0.0.1", port=PORT)
         admin_cur = admin.cursor()
-        admin_cur.execute("CREATE OR REPLACE DATABASE fac_refused_db")
+        admin_cur.execute("CREATE OR REPLACE DATABASE fac_unset_db")
         admin_cur.execute("DROP WAREHOUSE IF EXISTS fac_late_wh")
-        conn = sc.connect(host="127.0.0.1", port=PORT, warehouse="fac_late_wh",
-                          database="fac_refused_db")
-        cur = conn.cursor()
-        # The USE WAREHOUSE is refused, and stays in line: nothing runs without it, and the
-        # USE DATABASE after it is not skipped over either.
-        for sql in ("SELECT 1", "SELECT CURRENT_WAREHOUSE()"):
-            with self.assertRaises(errors.ProgrammingError) as caught:
-                cur.execute(sql)
-            self.assertEqual("USE WAREHOUSE fac_late_wh", caught.exception.query)
-        # Once the warehouse exists, the next statement applies the rest of the setup.
-        admin_cur.execute("CREATE WAREHOUSE fac_late_wh")
         admin.close()
-        cur.execute("SELECT CURRENT_WAREHOUSE() AS w, CURRENT_DATABASE() AS d")
-        self.assertEqual([("FAC_LATE_WH", "FAC_REFUSED_DB")], cur.fetchall())
+        cases = (
+            (dict(warehouse="fac_late_wh", database="fac_unset_db"), (None, "FAC_UNSET_DB")),
+            (dict(database="fac_no_such_db", schema="PUBLIC"), (None, None)),
+            (dict(schema="public"), (None, None)),
+        )
+        for kwargs, expected in cases:
+            conn = sc.connect(host="127.0.0.1", port=PORT, **kwargs)
+            cur = conn.cursor()
+            cur.execute("SELECT CURRENT_WAREHOUSE() AS w, CURRENT_DATABASE() AS d")
+            self.assertEqual([expected], cur.fetchall(), kwargs)
+            conn.close()
+
+    def test_a_database_without_public_takes_schema_public(self):
+        # SNOWFLAKE holds no PUBLIC schema, as on the account: the login opens in the
+        # database with no schema rather than failing.
+        conn = sc.connect(host="127.0.0.1", port=PORT, database="SNOWFLAKE", schema="public")
+        cur = conn.cursor()
+        cur.execute("SELECT CURRENT_DATABASE() AS d, CURRENT_SCHEMA() AS s")
+        self.assertEqual([("SNOWFLAKE", None)], cur.fetchall())
         conn.close()
 
-    def test_with_autocommit_off_a_refused_setup_leaves_the_transaction_owed(self):
+    def test_a_role_the_session_cannot_take_still_refuses(self):
+        conn = sc.connect(host="127.0.0.1", port=PORT, role="fac_no_such_role")
+        with self.assertRaises(errors.ProgrammingError) as caught:
+            conn.cursor().execute("SELECT 1")
+        self.assertEqual("USE ROLE fac_no_such_role", caught.exception.query)
+        conn.close()
+
+    def test_with_autocommit_off_a_missing_schema_still_owes_the_transaction(self):
         admin = sc.connect(host="127.0.0.1", port=PORT)
         admin_cur = admin.cursor()
         admin_cur.execute("CREATE OR REPLACE DATABASE fac_owed_db")
+        admin_cur.execute("CREATE TABLE fac_owed_db.public.t (a INTEGER)")
         conn = sc.connect(host="127.0.0.1", port=PORT, database="fac_owed_db",
-                          schema="s_late", autocommit=False)
+                          schema="s_missing", autocommit=False)
         cur = conn.cursor()
-        # USE SCHEMA is refused while the schema does not exist yet.
-        self.assertRaises(errors.ProgrammingError, cur.execute, "SELECT 1")
-        admin_cur.execute("CREATE SCHEMA fac_owed_db.s_late")
-        admin_cur.execute("CREATE TABLE fac_owed_db.s_late.t (a INTEGER)")
-        cur.execute("INSERT INTO t VALUES (1)")
+        cur.execute("INSERT INTO fac_owed_db.public.t VALUES (1)")
         # The INSERT ran inside the transaction autocommit off owed it, so a second session
         # does not see the row until commit(), and then does.
-        admin_cur.execute("SELECT COUNT(*) FROM fac_owed_db.s_late.t")
+        admin_cur.execute("SELECT COUNT(*) FROM fac_owed_db.public.t")
         self.assertEqual([(0,)], admin_cur.fetchall())
         conn.commit()
-        admin_cur.execute("SELECT COUNT(*) FROM fac_owed_db.s_late.t")
+        admin_cur.execute("SELECT COUNT(*) FROM fac_owed_db.public.t")
         self.assertEqual([(1,)], admin_cur.fetchall())
         conn.close()
         admin.close()
-
 
 @unittest.skipUnless(os.environ.get("FL_CORPUS"),
                      "set FL_CORPUS to frostlake's engine/src/test/resources/testkit"

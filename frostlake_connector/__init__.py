@@ -21,6 +21,7 @@ it, and the setup from connect() goes back on a session that replaces one the en
 unless the lost one held a transaction or context of the caller's (SessionLostError).
 """
 
+import re as _re
 import uuid as _uuid
 from collections import namedtuple as _namedtuple
 
@@ -41,7 +42,7 @@ from .errors import (  # noqa: F401  (re-exported for `except frostlake_connecto
     SessionLostError,
 )
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 apilevel = "2.0"
 threadsafety = 2
 paramstyle = "pyformat"
@@ -86,15 +87,18 @@ class FrostlakeConnection(object):
         self.database = kwargs.get("database")
         self.schema = kwargs.get("schema")
 
+        # As an account's login does: a role the session cannot take refuses the connection,
+        # while a warehouse, database or schema that is missing, or not the role's, is left
+        # unset and the connection opens all the same (_use_if_usable).
         scope = []
         if self.role:
             scope.append("USE ROLE " + _quote_ident(self.role))
         if self.warehouse:
-            scope.append("USE WAREHOUSE " + _quote_ident(self.warehouse))
+            scope.append(_use_if_usable("USE WAREHOUSE " + _quote_ident(self.warehouse)))
         if self.database:
-            scope.append("USE DATABASE " + _quote_ident(self.database))
+            scope.append(_use_if_usable("USE DATABASE " + _quote_ident(self.database)))
         if self.schema:
-            scope.append("USE SCHEMA " + _quote_ident(self.schema))
+            scope.append(_use_if_usable("USE SCHEMA " + _quote_ident(self.schema)))
         session_parameters = dict(kwargs.get("session_parameters") or {})
         if kwargs.get("timezone"):
             session_parameters.setdefault("TIMEZONE", kwargs["timezone"])
@@ -366,6 +370,17 @@ def _quote_ident(name):
     return _frostlake._quote_ident(name)
 
 
+def _use_if_usable(statement):
+    """A USE that leaves the session where it stands when the engine refuses it.
+
+    It runs inside an anonymous block whose handler takes any refusal, so the statement
+    itself always succeeds; it is still part of the connection's scope, and goes back on
+    any session that replaces a lost one.
+    """
+    return "EXECUTE IMMEDIATE " + _frostlake._encode_string(
+        "BEGIN " + statement + "; EXCEPTION WHEN OTHER THEN NULL; END;")
+
+
 def _session_value(value):
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
@@ -378,15 +393,78 @@ def _session_value(value):
 # a$$b opens no dollar-quoted body.
 _NAME_START = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
 _NAME_PART = _NAME_START | frozenset("0123456789$")
+# The schemes of the lexer's FILE_URL, the unquoted URL of a PUT or GET.
+_URL_SCHEMES = frozenset(("FILE", "S3", "AZURE", "GCS", "HTTPS", "HTTP"))
+_URL_REST = _re.compile(r"[^ \t\r\n',;)]*")
+_BACKTICK_NAME = _re.compile(r"`[\x21\x23-\x26\x28-\x5f\x61-\x7e]+`")
+_SESSION_VARIABLE = _re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
+# The lexer's number tokens; the longest match is the token, as in the lexer.
+_NUMBER_FORMS = (
+    _re.compile(r"[0-9]+"),
+    _re.compile(r"[0-9]+\.[0-9]*(?:[eE][+-]?[0-9]+)?"),
+    _re.compile(r"[0-9]+[eE][+-]?[0-9]+"),
+    _re.compile(r"[0-9]+\.[0-9]+\.[0-9]+"),
+    _re.compile(r"0[xX][0-9a-fA-F]+"),
+    _re.compile(r"[0-9]+(?:\.[0-9]*)?[eE][+-]?"),
+    _re.compile(r"0[xX]"),
+    _re.compile(r"[0-9]+\.[0-9]+\."),
+)
 
 
 def _skip_name(sql, i):
-    """Index just past the name starting at `i`."""
+    """Index just past the name starting at `i`. A URL scheme followed by :// is the
+    lexer's FILE_URL instead, which runs to a blank, a quote, a comma, a semicolon or a
+    closing parenthesis: the // inside it starts no comment."""
     j = i + 1
     n = len(sql)
     while j < n and sql[j] in _NAME_PART:
         j += 1
+    if sql.startswith("://", j) and sql[i:j].upper() in _URL_SCHEMES:
+        return _URL_REST.match(sql, j + 3).end()
     return j
+
+
+def _skip_number(sql, i):
+    """Index just past the number starting at the digit at `i`, read as the lexer reads
+    one: 1e5 and 0x1F are one token each, so a $$ right after them opens a body."""
+    end = i + 1
+    for form in _NUMBER_FORMS:
+        found = form.match(sql, i)
+        if found is not None and found.end() > end:
+            end = found.end()
+    return end
+
+
+def _skip_non_code(sql, i):
+    """Index just past the literal, quoted identifier, $$ body, comment, name, number or
+    session variable starting at `i`, or -1 when `i` is code."""
+    ch = sql[i]
+    if ch in _NAME_START:
+        return _skip_name(sql, i)
+    if "0" <= ch <= "9":
+        return _skip_number(sql, i)
+    if ch == "'":
+        return _frostlake._skip_string(sql, i)
+    if ch == '"':
+        return _frostlake._skip_quoted(sql, i, '"')
+    if ch == "`":
+        # A name between backticks is one name; a backtick that opens none is a
+        # character of its own.
+        found = _BACKTICK_NAME.match(sql, i)
+        return -1 if found is None else found.end()
+    if sql.startswith("--", i) or sql.startswith("//", i):
+        return _frostlake._skip_line(sql, i)
+    if sql.startswith("/*", i):
+        end = sql.find("*/", i + 2)
+        return len(sql) if end < 0 else end + 2
+    if sql.startswith("$$", i):
+        # A $$…$$ body (procedure/UDF source) is data start to finish.
+        return _frostlake._skip_dollar_quoted(sql, i)
+    if ch == "$":
+        # $v is a session variable, so $v$$…$$ is $v and then a $$ body.
+        found = _SESSION_VARIABLE.match(sql, i)
+        return -1 if found is None else found.end()
+    return -1
 
 
 def _bind_pyformat(sql, params):
@@ -400,34 +478,8 @@ def _bind_pyformat(sql, params):
     n = len(sql)
     while i < n:
         ch = sql[i]
-        if ch == "'":
-            j = _frostlake._skip_string(sql, i)
-            out.append(sql[i:j])
-            i = j
-        elif ch == '"':
-            j = _frostlake._skip_quoted(sql, i, '"')
-            out.append(sql[i:j])
-            i = j
-        elif ch == "-" and sql.startswith("--", i):
-            j = _frostlake._skip_line(sql, i)
-            out.append(sql[i:j])
-            i = j
-        elif ch == "/" and sql.startswith("/*", i):
-            end = sql.find("*/", i + 2)
-            j = n if end < 0 else end + 2
-            out.append(sql[i:j])
-            i = j
-        elif ch == "/" and sql.startswith("//", i):
-            j = _frostlake._skip_line(sql, i)
-            out.append(sql[i:j])
-            i = j
-        elif ch in _NAME_START:
-            j = _skip_name(sql, i)
-            out.append(sql[i:j])
-            i = j
-        elif ch == "$" and sql.startswith("$$", i):
-            # A $$…$$ body (procedure/UDF source) is data start to finish.
-            j = _frostlake._skip_dollar_quoted(sql, i)
+        j = _skip_non_code(sql, i)
+        if j >= 0:
             out.append(sql[i:j])
             i = j
         elif ch == "%":
@@ -474,23 +526,11 @@ def _split_statements(sql_text):
     n = len(sql_text)
     while i < n:
         ch = sql_text[i]
-        if ch == "'":
-            i = _frostlake._skip_string(sql_text, i)
-        elif ch == '"':
-            i = _frostlake._skip_quoted(sql_text, i, '"')
-        elif ch == "-" and sql_text.startswith("--", i):
-            i = _frostlake._skip_line(sql_text, i)
-        elif ch == "/" and sql_text.startswith("/*", i):
-            end = sql_text.find("*/", i + 2)
-            i = n if end < 0 else end + 2
-        elif ch == "/" and sql_text.startswith("//", i):
-            i = _frostlake._skip_line(sql_text, i)
-        elif ch in _NAME_START:
-            i = _skip_name(sql_text, i)
-        elif ch == "$" and sql_text.startswith("$$", i):
-            # Procedure and UDF bodies are full of semicolons; splitting on them would
-            # tear a CREATE PROCEDURE into fragments.
-            i = _frostlake._skip_dollar_quoted(sql_text, i)
+        # Procedure and UDF bodies are full of semicolons; splitting on them would
+        # tear a CREATE PROCEDURE into fragments.
+        past = _skip_non_code(sql_text, i)
+        if past >= 0:
+            i = past
         elif ch == ";":
             statement = sql_text[start:i].strip()
             if statement:
